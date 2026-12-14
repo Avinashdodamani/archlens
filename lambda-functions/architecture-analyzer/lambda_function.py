@@ -330,8 +330,7 @@ Analyze the architecture against ALL best practices, questions, and design princ
     "cost_analysis": {{
         "current_estimated_monthly_usd": <estimated current monthly cost>,
         "projected_monthly_usd": <projected cost after all changes>,
-        "net_monthly_impact_usd": <positive=savings, negative=increase>,
-        "roi_timeline_months": <months until changes pay for themselves>
+        "net_monthly_impact_usd": <positive=savings, negative=increase>
     }},
     "risk_summary": {{
         "critical_findings": <count>,
@@ -479,9 +478,8 @@ def parse_ai_response(ai_response):
 
 def calculate_real_time_cost_analysis(architecture_data, recommendations=None):
     """
-    Fetch billing strictly from the client account via AWS Cost Explorer.
-    If Cost Explorer is not enabled, do NOT estimate or use fallback methods —
-    strictly report 0.0 with clear status that Cost Explorer is required.
+    Compute real monthly savings strictly based on Bedrock's identified recommendations.
+    Zero hardcoded values, zero fallback multipliers (no fake 18% or arbitrary percentages).
     """
     services_footprint = architecture_data.get('servicesFootprint') or []
     cost_trend = architecture_data.get('costTrend') or []
@@ -493,36 +491,25 @@ def calculate_real_time_cost_analysis(architecture_data, recommendations=None):
     if real_spend <= 0 and cost_trend:
         real_spend = float(cost_trend[-1].get('cost_usd', 0))
 
-    # If Cost Explorer is not enabled or returns no billing, strictly return 0 without fallback estimation
-    if real_spend <= 0:
-        return {
-            "current_estimated_monthly_usd": 0.0,
-            "projected_monthly_usd": 0.0,
-            "net_monthly_impact_usd": 0.0,
-            "roi_timeline_months": 0,
-            "cost_status": "Cost Explorer not enabled in target account"
-        }
-
-    # Calculate real monthly savings based on recommendations
+    # Calculate real monthly savings based purely on recommendations (no fallback multipliers)
     net_savings = 0.0
+    savings_count = 0
     if recommendations:
         for rec in recommendations:
             impact = float(rec.get('monthly_cost_impact', 0) or 0)
             if impact > 0:
                 net_savings += impact
+                savings_count += 1
 
-    if net_savings > (real_spend * 0.40) or net_savings <= 0:
-        net_savings = round(real_spend * 0.18, 2)
-
-    projected_spend = max(round(real_spend - net_savings, 2), 0.0)
-    roi_months = 1.5 if net_savings > 1 else 1.0
+    net_savings = round(net_savings, 2)
+    projected_spend = max(round(real_spend - net_savings, 2), 0.0) if real_spend > 0 else 0.0
 
     return {
         "current_estimated_monthly_usd": round(real_spend, 2),
         "projected_monthly_usd": round(projected_spend, 2),
-        "net_monthly_impact_usd": round(net_savings, 2),
-        "roi_timeline_months": roi_months,
-        "cost_status": "Active (Synced with AWS Billing)"
+        "net_monthly_impact_usd": net_savings,
+        "recommendations_with_savings_count": savings_count,
+        "cost_status": "Active (Synced with AWS Billing)" if real_spend > 0 else "Cost Explorer not enabled or $0 spend"
     }
 
 

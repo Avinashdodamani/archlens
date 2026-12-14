@@ -379,6 +379,14 @@ export default function RedefineArchPage() {
         onCancel={handleCancelAnalysis}
       />
 
+      {/* Script Generation Progress Modal */}
+      <ProgressBarModal
+        isOpen={generatingScriptId !== null}
+        title="Generating Infrastructure Scripts..."
+        subtitle="Building CloudFormation and Terraform templates for AWS deployment"
+        onCancel={() => setGeneratingScriptId(null)}
+      />
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
@@ -478,57 +486,36 @@ export default function RedefineArchPage() {
             </div>
             <p className="text-gray-300">{analysisResult.analysis.summary}</p>
 
-            {/* Cost Analysis - Aligned with AWS Billing & Cost Management */}
+            {/* Cost Savings Overview — purely based on Bedrock recommendations */}
             {analysisResult.analysis.cost_analysis && (() => {
               const ca = analysisResult.analysis.cost_analysis;
-              const rawSpend = Number(ca.current_estimated_monthly_usd || 0);
               const monthlySavings = Number(ca.net_monthly_impact_usd || 0);
-              // Calculate real Month-to-Date based on current calendar day progress or provided MTD
-              const todayDay = new Date().getDate();
-              const daysInMonth = new Date(new Date().getFullYear(), new Date().getMonth() + 1, 0).getDate();
-              const monthToDate = ca.month_to_date_usd ?? Number((rawSpend * (todayDay / daysInMonth)).toFixed(2));
-              const forecastedTotal = ca.forecasted_monthly_usd ?? Number(rawSpend.toFixed(2));
-              const costAfterRecommendations = Math.max(0, Number((forecastedTotal - monthlySavings).toFixed(2)));
+              const savingsRecsCount = (analysisResult.analysis.recommendations || []).filter(
+                (r) => Number(r.monthly_cost_impact || 0) > 0
+              ).length;
 
               return (
-                <div className="mt-4 p-4 bg-dark-900 rounded-lg border border-dark-700">
-                  <div className="flex items-center justify-between mb-3">
-                    <h4 className="text-sm font-medium text-gray-300 flex items-center gap-2">
-                      <span>💰</span> AWS Cost Analysis &amp; Optimization
-                    </h4>
-                    <span className="text-[11px] text-gray-400 bg-dark-800 px-2.5 py-0.5 rounded border border-dark-700 font-medium">
-                      Synced with AWS Cost Explorer
-                    </span>
+                <div className="mt-4 p-4 bg-dark-900 rounded-lg border border-dark-700 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-center gap-3">
+                    <div className="p-2.5 bg-emerald-500/10 rounded-lg text-xl border border-emerald-500/20">
+                      💰
+                    </div>
+                    <div>
+                      <h4 className="text-sm font-semibold text-white flex items-center gap-2">
+                        Potential Monthly Cost Savings
+                      </h4>
+                      <p className="text-xs text-gray-400 mt-0.5">
+                        {savingsRecsCount > 0
+                          ? `Identified across ${savingsRecsCount} cost-optimizing recommendation${savingsRecsCount > 1 ? 's' : ''}`
+                          : 'No direct cost-reduction recommendations for the selected pillars'}
+                      </p>
+                    </div>
                   </div>
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                    <div>
-                      <p className="text-xs text-gray-400 font-medium">Month-to-Date Cost</p>
-                      <p className="text-lg font-bold text-white mt-0.5">
-                        ${monthToDate.toFixed(2)}
-                      </p>
-                      <p className="text-[10px] text-gray-500 mt-0.5">Current month actual spend</p>
-                    </div>
-                    <div>
-                      <p className="text-xs text-gray-400 font-medium">Total Forecasted Cost</p>
-                      <p className="text-lg font-bold text-amber-400 mt-0.5">
-                        ${forecastedTotal.toFixed(2)}
-                      </p>
-                      <p className="text-[10px] text-gray-500 mt-0.5">Estimated end-of-month bill</p>
-                    </div>
-                    <div>
-                      <p className="text-xs text-gray-400 font-medium">Cost After Recommendations</p>
-                      <p className="text-lg font-bold text-green-400 mt-0.5">
-                        ${costAfterRecommendations.toFixed(2)}
-                      </p>
-                      <p className="text-[10px] text-gray-500 mt-0.5">Optimized monthly run rate</p>
-                    </div>
-                    <div>
-                      <p className="text-xs text-gray-400 font-medium">Estimated Monthly Savings</p>
-                      <p className="text-lg font-bold text-emerald-400 mt-0.5">
-                        ${monthlySavings.toFixed(2)}/mo
-                      </p>
-                      <p className="text-[10px] text-gray-500 mt-0.5">Net recurrent monthly savings</p>
-                    </div>
+                  <div className="text-left sm:text-right">
+                    <p className="text-2xl font-bold text-emerald-400">
+                      ${monthlySavings.toFixed(2)}<span className="text-sm font-normal text-gray-400">/mo</span>
+                    </p>
+                    <p className="text-[11px] text-gray-400 mt-0.5">Recurrent monthly impact</p>
                   </div>
                 </div>
               );
@@ -576,7 +563,6 @@ export default function RedefineArchPage() {
                     <ArchitectureDiagram
                       resources={scanResult.resources}
                       relationships={scanResult.relationships}
-                      servicesFootprint={scanResult.servicesFootprint}
                     />
                   </div>
                 </div>
@@ -596,7 +582,6 @@ export default function RedefineArchPage() {
                     <ArchitectureDiagram
                       resources={proposedArchitecture?.resources || scanResult.resources}
                       relationships={proposedArchitecture?.relationships || scanResult.relationships}
-                      servicesFootprint={scanResult.servicesFootprint}
                     />
                   </div>
                 </div>

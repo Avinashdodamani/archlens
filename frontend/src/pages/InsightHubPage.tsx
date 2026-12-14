@@ -43,6 +43,7 @@ interface ScheduleItem {
   dayOfWeek?: string;
   timezone?: string;
   label?: string;
+  notificationEmail?: string;
   enabled: boolean;
   status?: string;
   lastRunAt?: string;
@@ -129,6 +130,7 @@ export default function InsightHubPage() {
   const [schedTime, setSchedTime] = useState('02:00');
   const [schedDay, setSchedDay] = useState('Monday');
   const [schedRegion, setSchedRegion] = useState<string>(() => selectedRegion || 'ap-south-1');
+  const [schedEmail, setSchedEmail] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
 
   // Auto-detect browser timezone
@@ -293,6 +295,11 @@ export default function InsightHubPage() {
       toast.error('Select a time for the scan.');
       return;
     }
+    const cleanEmail = schedEmail.trim();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      toast.error('Enter a valid notification email address to receive scan reports.');
+      return;
+    }
     setScheduleLoading(true);
     try {
       const runAt = schedFreq === 'once'
@@ -318,10 +325,12 @@ export default function InsightHubPage() {
         dayOfWeek: schedFreq === 'weekly' ? schedDay.toLowerCase() : undefined,
         timezone: schedTimezone,
         label,
+        notificationEmail: cleanEmail,
       });
       if (res.error) { toast.error(res.error); return; }
       toast.success(editingId ? 'Schedule updated.' : 'Scan scheduled.');
       setSchedDate('');
+      setSchedEmail('');
       setEditingId(null);
       loadSchedules();
     } catch {
@@ -336,6 +345,8 @@ export default function InsightHubPage() {
     setEditingId(s.scheduleId);
     setSchedFreq(s.frequency);
     if (s.timezone) setSchedTimezone(s.timezone);
+    if (s.region) setSchedRegion(s.region);
+    setSchedEmail(s.notificationEmail || '');
 
     if (s.frequency === 'once' && s.runAt) {
       const parts = s.runAt.split('T');
@@ -355,6 +366,7 @@ export default function InsightHubPage() {
     setEditingId(null);
     setSchedDate('');
     setSchedTime('02:00');
+    setSchedEmail('');
   }
 
   async function handleRunScheduleNow(scheduleId: string) {
@@ -457,8 +469,8 @@ export default function InsightHubPage() {
             <div>
               <p className="text-xs text-gray-500 font-medium uppercase tracking-wide">Cost Savings</p>
               <p className="text-2xl font-bold text-white">
-                {analysisResult?.analysis?.cost_analysis?.net_monthly_impact_usd
-                  ? `$${analysisResult.analysis.cost_analysis.net_monthly_impact_usd}`
+                {analysisResult?.analysis?.cost_analysis?.net_monthly_impact_usd !== undefined
+                  ? `$${Number(analysisResult.analysis.cost_analysis.net_monthly_impact_usd).toFixed(2)}`
                   : '--'}
               </p>
             </div>
@@ -675,6 +687,20 @@ export default function InsightHubPage() {
               </select>
             </div>
 
+            <div>
+              <label className="block text-xs text-gray-400 mb-1">
+                Notification Email <span className="text-red-400">*</span>
+              </label>
+              <input
+                type="email"
+                required
+                placeholder="alerts@company.com"
+                className="input-field min-w-[220px]"
+                value={schedEmail}
+                onChange={(e) => setSchedEmail(e.target.value)}
+              />
+            </div>
+
             <div className="flex items-center gap-2">
               <button
                 onClick={handleCreateSchedule}
@@ -767,6 +793,9 @@ export default function InsightHubPage() {
                       </div>
                       <p className="text-[11px] text-gray-400 mt-1 flex flex-wrap items-center gap-x-2">
                         <span>Target: <strong>{s.region}</strong></span>
+                        {s.notificationEmail && (
+                          <span>· Notify: <strong className="text-gray-300">{s.notificationEmail}</strong></span>
+                        )}
                         {nextRunFormatted && s.status !== 'completed' && s.enabled && (
                           <span>· Next run: <strong className="text-gray-300">{nextRunFormatted}</strong> ({nextRunRel})</span>
                         )}
