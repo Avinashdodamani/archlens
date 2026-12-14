@@ -10,17 +10,19 @@ Each EventBridge schedule targets THIS Lambda with a "run" action carrying the
 scan parameters; on "run" we invoke discovery + drift (with email alert).
 
 API actions (via /schedule):
-  create  { accountId, roleArn, region, externalId?, regions?, frequency, runAt?, dailyTime?, dayOfWeek?, label? }
+  create  { accountId, roleArn, region, notificationEmail, externalId?, regions?, frequency, runAt?, dailyTime?, dayOfWeek?, label? }
+  update  { scheduleId, notificationEmail?, frequency?, runAt?, dailyTime?, dayOfWeek?, timezone?, label? }
   list    { accountId }
   enable  { scheduleId }
   disable { scheduleId }
   delete  { scheduleId }
-  run     { ...scan params }   (invoked by EventBridge Scheduler)
+  run     { ...scan params }   (invoked by EventBridge Scheduler or Run Now)
 """
 
 import json
 import boto3
 import os
+import re
 import uuid
 import logging
 import zoneinfo
@@ -33,7 +35,7 @@ logger.setLevel(logging.INFO)
 dynamodb = boto3.resource('dynamodb')
 lambda_client = boto3.client('lambda')
 scheduler = boto3.client('scheduler')
-sns_client = boto3.client('sns')
+ses_client = boto3.client('ses', region_name=os.environ.get('SES_REGION', os.environ.get('AWS_REGION', 'ap-south-1')))
 
 SCHEDULES_TABLE = os.environ.get('SCHEDULES_TABLE', 'archlens-schedules')
 DISCOVERY_FUNCTION = os.environ.get('DISCOVERY_FUNCTION', 'archlens-resource-discovery')
@@ -41,7 +43,7 @@ DRIFT_FUNCTION = os.environ.get('DRIFT_FUNCTION', 'archlens-drift-detector')
 SELF_FUNCTION_ARN = os.environ.get('SELF_FUNCTION_ARN', '')
 SCHEDULER_ROLE_ARN = os.environ.get('SCHEDULER_ROLE_ARN', '')
 SCHEDULE_GROUP = os.environ.get('SCHEDULE_GROUP', 'default')
-SNS_TOPIC_ARN = os.environ.get('SNS_TOPIC_ARN', '')
+SES_SENDER_EMAIL = os.environ.get('SES_SENDER_EMAIL', '').strip()
 
 WEEKDAY_CRON = {
     'sunday': 1, 'monday': 2, 'tuesday': 3, 'wednesday': 4,
@@ -98,6 +100,29 @@ CORS_HEADERS = {
 
 def _table():
     return dynamodb.Table(SCHEDULES_TABLE)
+
+
+def _is_valid_email(email):
+    return bool(email and re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$', str(email).strip()))
+
+
+def _send_ses_email(to_email, subject, email_body):
+    """Send scheduled scan report directly to the schedule's notification email via Amazon SES."""
+    if not to_email:
+        logger.info("No notificationEmail configured for schedule; skipping SES email.")
+        return
+    if not SES_SENDER_EMAIL:
+        logger.warning("SES_SENDER_EMAIL env var is not set; skipping SES email.")
+        return
+    ses_client.send_email(
+        Source=SES_SENDER_EMAIL,
+        Destination={'ToAddresses': [to_email]},
+        Message={
+            'Subject': {'Data': subject, 'Charset': 'UTF-8'},
+            'Body': {'Text': {'Data': email_body, 'Charset': 'UTF-8'}},
+        },
+    )
+    logger.info(f"Sent scheduled scan email via SES to {to_email}")
 
 
 def _resp(status, payload):
@@ -157,8 +182,11 @@ def create_schedule(body):
     account_id = body.get('accountId')
     role_arn = body.get('roleArn')
     region = body.get('region')
+    notification_email = (body.get('notificationEmail') or '').strip()
     if not (account_id and role_arn and region):
         return _resp(400, {'error': 'accountId, roleArn and region are required'})
+    if not _is_valid_email(notification_email):
+        return _resp(400, {'error': 'A valid notificationEmail is required'})
     if not (SELF_FUNCTION_ARN and SCHEDULER_ROLE_ARN):
         return _resp(500, {'error': 'Scheduler is not fully configured (missing SELF_FUNCTION_ARN or SCHEDULER_ROLE_ARN).'})
 
@@ -229,6 +257,7 @@ def create_schedule(body):
         'timezone': tz_str,
         'nextRunAt': next_run or '',
         'label': label,
+        'notificationEmail': notification_email,
         'enabled': True,
         'status': 'scheduled',
         'lastRunAt': '',
@@ -315,6 +344,12 @@ def update_schedule(body):
     daily_time = body.get('dailyTime', item.get('dailyTime', '02:00'))
     day_of_week = body.get('dayOfWeek', item.get('dayOfWeek', 'monday'))
     tz_requested = body.get('timezone', item.get('timezone', 'UTC'))
+    notification_email = (
+        body.get('notificationEmail') if 'notificationEmail' in body else item.get('notificationEmail', '')
+    )
+    notification_email = (notification_email or '').strip()
+    if not _is_valid_email(notification_email):
+        return _resp(400, {'error': 'A valid notificationEmail is required'})
 
     try:
         expr, next_run, tz_str = _schedule_expression(frequency, run_at, daily_time, day_of_week, tz_requested)
@@ -362,12 +397,12 @@ def update_schedule(body):
         Key={'accountId': item['accountId'], 'scheduleId': schedule_id},
         UpdateExpression=('SET frequency = :f, runAt = :r, dailyTime = :d, '
                           'dayOfWeek = :w, #tz = :tz, nextRunAt = :n, enabled = :e, '
-                          'label = :l, #st = :s, updatedAt = :t'),
+                          'label = :l, notificationEmail = :ne, #st = :s, updatedAt = :t'),
         ExpressionAttributeNames={'#st': 'status', '#tz': 'timezone'},
         ExpressionAttributeValues={
             ':f': frequency, ':r': run_at or '', ':d': daily_time,
             ':w': day_of_week, ':tz': tz_str, ':n': next_run or '', ':e': True,
-            ':l': label, ':s': 'scheduled', ':t': datetime.now(timezone.utc).isoformat(),
+            ':l': label, ':ne': notification_email, ':s': 'scheduled', ':t': datetime.now(timezone.utc).isoformat(),
         },
     )
     updated = _find(schedule_id)
@@ -389,6 +424,7 @@ def run_schedule(body):
     account_id = body.get('accountId') or (item.get('accountId') if item else '')
     external_id = body.get('externalId') or (item.get('externalId') if item else None)
     regions = body.get('regions') or (item.get('regions') if item else ([region] if region else []))
+    notification_email = (item.get('notificationEmail') if item else None) or ''
 
     if not (role_arn and region and account_id):
         return _resp(400, {'error': 'Cannot run schedule: missing roleArn, region or accountId'})
@@ -499,18 +535,12 @@ def run_schedule(body):
                 f"benchmarks, and Well-Architected Framework recommendations:\n"
                 f"{cf_url_line}\n"
                 f"================================================================================\n"
-                f"This is an automated system notification delivered via Amazon SNS."
+                f"This is an automated system notification delivered via Amazon SES."
             )
 
-            if SNS_TOPIC_ARN:
-                sns_client.publish(
-                    TopicArn=SNS_TOPIC_ARN,
-                    Subject=subject,
-                    Message=email_body,
-                )
-                logger.info(f"Published scheduled scan success email to {SNS_TOPIC_ARN}")
+            _send_ses_email(notification_email, subject, email_body)
         except Exception as se:
-            logger.warning(f"Failed to compile or publish SNS success email: {se}")
+            logger.warning(f"Failed to compile or send SES success email: {se}")
 
     else:
         # Failure email alert
@@ -538,18 +568,12 @@ def run_schedule(body):
                 f"Access ArchLens Management Console:\n"
                 f"{cf_url_line}\n"
                 f"================================================================================\n"
-                f"This is an automated system notification delivered via Amazon SNS."
+                f"This is an automated system notification delivered via Amazon SES."
             )
 
-            if SNS_TOPIC_ARN:
-                sns_client.publish(
-                    TopicArn=SNS_TOPIC_ARN,
-                    Subject=subject,
-                    Message=email_body,
-                )
-                logger.info(f"Published scheduled scan failure email to {SNS_TOPIC_ARN}")
+            _send_ses_email(notification_email, subject, email_body)
         except Exception as se:
-            logger.warning(f"Failed to compile or publish SNS failure email: {se}")
+            logger.warning(f"Failed to compile or send SES failure email: {se}")
 
     # Update lastRunAt and nextRunAt
     if sid and item:

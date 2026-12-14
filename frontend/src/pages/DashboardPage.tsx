@@ -47,7 +47,7 @@ import { formatScanTime } from '../utils/formatDate';
 
 export default function DashboardPage() {
 
-  const { scanResult, analysisResult, savedScans, connectedAccounts, activeAccountId, darkMode, currentStep, syncScansFromBackend } = useAppStore();
+  const { scanResult, analysisResult, savedScans, connectedAccounts, activeAccountId, darkMode, syncScansFromBackend } = useAppStore();
 
   useEffect(() => {
     syncScansFromBackend();

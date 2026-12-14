@@ -65,7 +65,6 @@ interface Relationship {
 interface ArchitectureDiagramProps {
   resources: Resource[];
   relationships: Relationship[];
-  servicesFootprint?: { service: string; monthly_cost_usd: number }[];
   viewMode?: DiagramViewMode;
   accountId?: string;
 }
@@ -794,8 +793,7 @@ function buildCloudChildren(
 
 function serviceNodeContent(
   r: Resource,
-  isDark: boolean,
-  costUsd?: number
+  isDark: boolean
 ) {
   if (r.id.startsWith('__subnet_badge_')) {
     const isPublic = r.is_public;
@@ -869,11 +867,6 @@ function serviceNodeContent(
       >
         {officialServiceName}
       </div>
-      {costUsd !== undefined && costUsd > 0 && (
-        <div style={{ fontSize: '9px', fontWeight: 700, color: '#22c55e', marginTop: '1px' }}>
-          ${costUsd.toFixed(0)}/mo
-        </div>
-      )}
     </div>
   );
 }
@@ -933,9 +926,7 @@ function boundaryNodeData(labelText: string, labelColor: string, styleKey: strin
 function elkToReactFlow(
   root: ElkNode,
   isDark: boolean,
-  viewMode: DiagramViewMode,
-  costMap: Map<string, number> = new Map(),
-  maxCost = 0
+  viewMode: DiagramViewMode
 ): Node[] {
   const nodes: Node[] = [];
   const groupStyles = getGroupStyles(isDark);
@@ -1019,32 +1010,19 @@ function elkToReactFlow(
         boxShadow = '0 0 10px rgba(34, 197, 94, 0.6)';
       }
 
-      // Cost View: size the node by its service's monthly cost + show $.
-      const isCost = viewMode === 'cost';
-      const costUsd = isCost ? costMap.get(r.type) : undefined;
-      let extraW = 0;
-      let extraH = 0;
-      if (isCost && costUsd && maxCost > 0) {
-        const scale = Math.min(costUsd / maxCost, 1); // 0..1
-        extraW = Math.round(scale * 60);
-        extraH = Math.round(scale * 40);
-        borderColor = '#22c55e';
-        boxShadow = `0 0 ${4 + scale * 12}px #22c55e80`;
-      }
-
       nodes.push({
         id: r.id,
         type: 'service',
         position: { x, y },
         ...(parentId ? { parentNode: parentId, extent: 'parent' as const } : {}),
         data: {
-          content: serviceNodeContent(r, isDark, costUsd),
+          content: serviceNodeContent(r, isDark),
         },
         style: {
-          width: (node.width ?? NODE_WIDTH) + extraW,
-          height: (node.height ?? NODE_HEIGHT) + extraH,
+          width: node.width ?? NODE_WIDTH,
+          height: node.height ?? NODE_HEIGHT,
           background: isDark ? '#1e293b' : '#ffffff',
-          border: `${isSecurity || isCost || r.isRecommended ? 3 : 2}px solid ${borderColor}`,
+          border: `${isSecurity || r.isRecommended ? 3 : 2}px solid ${borderColor}`,
           borderRadius: '10px',
           ...(boxShadow ? { boxShadow } : {}),
         },
@@ -1428,7 +1406,6 @@ async function buildAndLayout(
   relationships: Relationship[],
   isDark: boolean,
   viewMode: DiagramViewMode,
-  servicesFootprint: { service: string; monthly_cost_usd: number }[] = [],
   explicitAccountId?: string
 ): Promise<{ nodes: Node[]; edges: Edge[] }> {
   const serviceResources = resources.filter(
@@ -1437,32 +1414,6 @@ async function buildAndLayout(
 
   if (serviceResources.length === 0) {
     return { nodes: [], edges: [] };
-  }
-
-  // Cost View: map each resource TYPE → monthly cost from the billing footprint.
-  const costMap = new Map<string, number>();
-  let maxCost = 0;
-  if (viewMode === 'cost' && servicesFootprint.length) {
-    const typeKeywords: Record<string, string[]> = {
-      EC2: ['elastic compute', 'ec2'], Lambda: ['lambda'], S3: ['simple storage', 's3'],
-      RDS: ['relational database', 'rds'], DynamoDB: ['dynamodb'], VPC: ['virtual private cloud', 'vpc'],
-      CloudFront: ['cloudfront'], ELB: ['load balancing'], APIGateway: ['api gateway'],
-      ECS: ['container service', 'ecs'], EKS: ['kubernetes', 'eks'], SNS: ['notification'],
-      SQS: ['queue'], KMS: ['key management'], ElastiCache: ['elasticache'], EFS: ['elastic file'],
-      Redshift: ['redshift'], Route53: ['route 53'], CloudWatch: ['cloudwatch'],
-      Neptune: ['neptune'], OpenSearch: ['opensearch', 'elasticsearch'], EMR: ['emr'],
-    };
-    for (const r of serviceResources) {
-      const kws = typeKeywords[r.type];
-      if (!kws) continue;
-      const match = servicesFootprint.find((s) =>
-        kws.some((kw) => (s.service || '').toLowerCase().includes(kw))
-      );
-      if (match) {
-        costMap.set(r.type, match.monthly_cost_usd);
-        maxCost = Math.max(maxCost, match.monthly_cost_usd);
-      }
-    }
   }
 
   // Metadata maps from the full (unfiltered) resource set.
@@ -1526,13 +1477,11 @@ async function buildAndLayout(
       const single = elkToReactFlow(
         { ...child, __kind: 'internet' },
         isDark,
-        viewMode,
-        costMap,
-        maxCost
+        viewMode
       );
       nodes.push(...single);
     } else {
-      nodes.push(...elkToReactFlow(child, isDark, viewMode, costMap, maxCost));
+      nodes.push(...elkToReactFlow(child, isDark, viewMode));
     }
   }
 
@@ -1590,17 +1539,6 @@ function DiagramLegend({
         />
         <span>Inferred</span>
       </div>
-      {viewMode === 'cost' && (
-        <>
-          <div style={{ marginTop: '8px', fontWeight: 600, marginBottom: '4px' }}>
-            Cost View
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <div style={{ width: '10px', height: '10px', borderRadius: '3px', background: '#22c55e' }} />
-            <span>Larger = higher monthly $</span>
-          </div>
-        </>
-      )}
       {viewMode === 'dataflow' && (
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '8px' }}>
           <div style={{ width: '24px', height: '2px', background: isDark ? '#38bdf8' : '#0284c7' }} />
@@ -1635,7 +1573,6 @@ function DiagramLegend({
 export default function ArchitectureDiagram({
   resources,
   relationships,
-  servicesFootprint = [],
   viewMode: propViewMode,
   accountId: propAccountId,
 }: ArchitectureDiagramProps) {
@@ -1662,7 +1599,7 @@ export default function ArchitectureDiagram({
     }
 
     setIsLayingOut(true);
-    buildAndLayout(resources, relationships, isDark, diagramViewMode, servicesFootprint, effectiveAccountId)
+    buildAndLayout(resources, relationships, isDark, diagramViewMode, effectiveAccountId)
       .then(({ nodes: laidNodes, edges: laidEdges }) => {
         if (cancelled) return;
         setNodes(laidNodes);
@@ -1680,7 +1617,7 @@ export default function ArchitectureDiagram({
     return () => {
       cancelled = true;
     };
-  }, [resources, relationships, isDark, diagramViewMode, servicesFootprint, effectiveAccountId, setNodes, setEdges]);
+  }, [resources, relationships, isDark, diagramViewMode, effectiveAccountId, setNodes, setEdges]);
 
   const diagramBg = getDiagramBackground(isDark);
   const gridColor = getDiagramGridColor(isDark);
@@ -1722,9 +1659,7 @@ export default function ArchitectureDiagram({
       ? 'Network View'
       : diagramViewMode === 'security'
       ? 'Security View'
-      : diagramViewMode === 'dataflow'
-      ? 'Data Flow View'
-      : 'Cost View';
+      : 'Data Flow View';
 
   return (
     <div style={{ width: '100%', height: '100%', position: 'relative' }}>

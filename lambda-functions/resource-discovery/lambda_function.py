@@ -1232,20 +1232,6 @@ def discover_security_hub(credentials, region):
     return resources
 
 
-def discover_config(credentials, region):
-    """Discover AWS Config recorders (as a resource node)."""
-    resources = []
-    try:
-        cfg = get_client('config', credentials, region)
-        for rec in cfg.describe_configuration_recorders().get('ConfigurationRecorders', []):
-            resources.append({
-                'type': 'Config', 'id': rec.get('name', 'config-recorder'),
-                'name': rec.get('name', 'Config Recorder'), 'region': region,
-            })
-    except ClientError:
-        pass
-    return resources
-
 
 def discover_fsx(credentials, region):
     """Discover FSx file systems."""
@@ -1425,60 +1411,6 @@ def _service_code_for_type(diagram_type):
     return reverse.get(diagram_type, diagram_type.lower())
 
 
-def _cost_explorer_name_to_code(ce_name):
-    """
-    Map a Cost Explorer service display name to an AWS service code.
-    Cost Explorer names look like 'Amazon Elastic Compute Cloud - Compute',
-    'Amazon Simple Storage Service', 'AWS Lambda', etc.
-    """
-    if not ce_name:
-        return ''
-    name = ce_name.lower()
-    mapping = [
-        ('elastic compute cloud', 'ec2'),
-        ('simple storage service', 's3'),
-        ('relational database', 'rds'),
-        ('aurora', 'rds'),
-        ('lambda', 'lambda'),
-        ('dynamodb', 'dynamodb'),
-        ('elastic load balancing', 'elasticloadbalancing'),
-        ('cloudfront', 'cloudfront'),
-        ('api gateway', 'apigateway'),
-        ('elastic container service', 'ecs'),
-        ('elastic kubernetes', 'eks'),
-        ('route 53', 'route53'),
-        ('simple notification', 'sns'),
-        ('simple queue', 'sqs'),
-        ('key management', 'kms'),
-        ('elasticache', 'elasticache'),
-        ('elastic file system', 'elasticfilesystem'),
-        ('redshift', 'redshift'),
-        ('kinesis', 'kinesis'),
-        ('sagemaker', 'sagemaker'),
-        ('glue', 'glue'),
-        ('athena', 'athena'),
-        ('cloudtrail', 'cloudtrail'),
-        ('cloudwatch', 'cloudwatch'),
-        ('step functions', 'states'),
-        ('eventbridge', 'events'),
-        ('secrets manager', 'secretsmanager'),
-        ('elastic beanstalk', 'elasticbeanstalk'),
-        ('bedrock', 'bedrock'),
-        ('cognito', 'cognito-idp'),
-        ('waf', 'waf'),
-        ('shield', 'shield'),
-        ('guardduty', 'guardduty'),
-        ('sagemaker', 'sagemaker'),
-        ('virtual private cloud', 'ec2'),
-        ('vpc', 'ec2'),
-    ]
-    for keyword, code in mapping:
-        if keyword in name:
-            return code
-    # Fallback: strip 'amazon '/'aws ' and collapse to a code-ish token.
-    cleaned = name.replace('amazon ', '').replace('aws ', '').strip()
-    return cleaned.split(' ')[0] if cleaned else ''
-
 
 def _friendly_service_type(service, res_type):
     """
@@ -1618,7 +1550,7 @@ SERVICE_CODE_TO_CLOUDFORMATION_TYPES = {
 def discover_via_cloudcontrol(credentials, region, type_name):
     """
     Use AWS Cloud Control API (universal, 100% read-only, free) to discover
-    resources for any AWS service dynamically without custom code.
+    resources dynamically with complete raw JSON configurations.
     """
     resources = []
     try:
@@ -1637,12 +1569,26 @@ def discover_via_cloudcontrol(credentials, region, type_name):
                 except Exception:
                     props = {}
 
+                # Deep inspection: if list_resources returns minimal properties, fetch 100% full raw JSON
+                if ident and (not props or len(props) <= 1):
+                    try:
+                        get_resp = cc.get_resource(TypeName=type_name, Identifier=ident)
+                        get_props = get_resp.get('ResourceDescription', {}).get('Properties', '{}')
+                        if isinstance(get_props, str):
+                            props = json.loads(get_props)
+                        elif isinstance(get_props, dict):
+                            props = get_props
+                    except Exception as ge:
+                        logger.debug(f"Cloud Control get_resource for {ident} skipped: {ge}")
+
                 res_name = (
                     props.get('Name') or
                     props.get('ClusterName') or
                     props.get('BrokerName') or
                     props.get('FlowName') or
                     props.get('ServerId') or
+                    props.get('DatabaseName') or
+                    props.get('TableName') or
                     (ident.split('/')[-1] if '/' in ident else ident)
                 )
                 type_simple = type_name.split('::')[-1]
@@ -1653,12 +1599,14 @@ def discover_via_cloudcontrol(credentials, region, type_name):
                     'region': region,
                     'status': props.get('State') or props.get('Status') or 'ACTIVE',
                     'properties': props,
+                    'configuration': props,
+                    'raw_config': props,
                     'discovered_via': 'cloudcontrol'
                 })
     except ClientError as e:
-        logger.info(f"Cloud Control query for {type_name} in {region} skipped: {e.response['Error']['Code']}")
+        logger.debug(f"Cloud Control query for {type_name} in {region} skipped: {e.response['Error']['Code']}")
     except Exception as e:
-        logger.info(f"Cloud Control query for {type_name} in {region} returned empty: {e}")
+        logger.debug(f"Cloud Control query for {type_name} in {region} returned empty: {e}")
     return resources
 
 
@@ -1685,18 +1633,35 @@ def _is_noise_resource(aws_service='', raw_resource_type='', r_type='', r_id='',
     return False
 
 
-def _inspect_extra_services(services_footprint, credentials, scan_regions, active_regions=None, primary_region=None):
+# Standard CloudFormation resource types for dynamic Cloud Control discovery
+DYNAMIC_CLOUDFORMATION_TYPES = [
+    'AWS::Kinesis::Stream',
+    'AWS::EFS::FileSystem',
+    'AWS::MSK::Cluster',
+    'AWS::MQ::Broker',
+    'AWS::AppRunner::Service',
+    'AWS::Lightsail::Instance',
+    'AWS::Glue::Job',
+    'AWS::Athena::WorkGroup',
+    'AWS::Redshift::Cluster',
+    'AWS::Neptune::DBCluster',
+    'AWS::DocDB::DBCluster',
+    'AWS::OpenSearchService::Domain',
+    'AWS::StepFunctions::StateMachine',
+    'AWS::Events::Rule',
+    'AWS::Cognito::UserPool',
+    'AWS::WAFv2::WebACL',
+    'AWS::EC2::TransitGateway',
+    'AWS::Backup::BackupVault',
+    'AWS::Backup::BackupPlan'
+]
+
+def _inspect_extra_services(credentials, scan_regions, active_regions=None, primary_region=None):
     """
-    Check Cost Explorer active services. If any active billable service is NOT
-    among our 48 primary scanners, automatically inspect it using AWS Cloud Control API.
-    If resources were deleted or don't exist, safely returns empty without failing.
-    Targets only active regions or primary region, and executes concurrently with a strict timeout.
+    Direct Cloud Control API discovery across active and selected regions.
+    Discovers resources dynamically without relying on Cost Explorer or AWS Config.
     """
     extra_found = []
-    if not services_footprint:
-        return extra_found
-
-    # Target only regions where active resources were detected, or fall back to primary region
     if active_regions:
         target_regions = [r for r in scan_regions if r in active_regions]
     else:
@@ -1706,38 +1671,20 @@ def _inspect_extra_services(services_footprint, credentials, scan_regions, activ
         target_regions = [primary_region] if (primary_region and primary_region != 'all') else (scan_regions[:1] if scan_regions else ['us-east-1'])
 
     cloudcontrol_tasks = []
-    for svc_item in services_footprint:
-        svc_display = svc_item.get('service', '')
-        svc_code = _cost_explorer_name_to_code(svc_display)
-        if not svc_code or svc_code in PRIMARY_SCANNED_SERVICE_CODES:
-            continue
-
-        # Skip billing noise like Tax, Marketplace, Refunds
-        if _is_noise_resource(aws_service=svc_display, raw_resource_type=svc_code):
-            continue
-
-        logger.info(f"Cost Explorer identified extra active service: {svc_display} (code: {svc_code})")
-
-        cfn_types = SERVICE_CODE_TO_CLOUDFORMATION_TYPES.get(svc_code)
-        if not cfn_types:
-            svc_clean = svc_code.replace('-', ' ').title().replace(' ', '')
-            cfn_types = [f"AWS::{svc_clean}::Instance", f"AWS::{svc_clean}::Cluster"]
-
-        for region in target_regions:
-            for type_name in cfn_types:
-                cloudcontrol_tasks.append((region, type_name))
+    for region in target_regions:
+        for type_name in DYNAMIC_CLOUDFORMATION_TYPES:
+            cloudcontrol_tasks.append((region, type_name))
 
     if not cloudcontrol_tasks:
         return extra_found
 
-    # Run Cloud Control discovery concurrently with a 2.5-second timeout budget
     try:
         with ThreadPoolExecutor(max_workers=min(len(cloudcontrol_tasks), 10)) as pool:
             futures = [
                 pool.submit(discover_via_cloudcontrol, credentials, reg, tname)
                 for reg, tname in cloudcontrol_tasks
             ]
-            for fut in as_completed(futures, timeout=2.5):
+            for fut in as_completed(futures, timeout=3.5):
                 try:
                     found = fut.result()
                     if found:
@@ -1746,62 +1693,27 @@ def _inspect_extra_services(services_footprint, credentials, scan_regions, activ
                 except Exception as cce:
                     logger.debug(f"Cloud Control query failed: {cce}")
     except Exception as e:
-        logger.warning(f"Cloud Control batch query skipped due to timeout or error: {e}")
+        logger.debug(f"Cloud Control batch query finished: {e}")
 
     return extra_found
 
 
-def discover_services_from_cost_explorer(credentials):
+def fetch_cost_trend(credentials):
     """
-    Query Cost Explorer to find WHICH services the client actually uses
-    (matches their billing exactly — catches services even if untagged).
-    Cost Explorer is global; returns a set of AWS service names with cost.
-    Used to report full service footprint and drive Cloud Control API discovery
-    for active services beyond the 48 core scanners.
-    """
-    services = []
-    try:
-        from datetime import timedelta
-        ce = get_client('ce', credentials, 'us-east-1')
-        end = datetime.utcnow().date()
-        start = end - timedelta(days=30)
-        response = ce.get_cost_and_usage(
-            TimePeriod={'Start': start.isoformat(), 'End': end.isoformat()},
-            Granularity='MONTHLY',
-            Metrics=['UnblendedCost'],
-            GroupBy=[{'Type': 'DIMENSION', 'Key': 'SERVICE'}],
-        )
-        for result in response.get('ResultsByTime', []):
-            for group in result.get('Groups', []):
-                svc_name = group.get('Keys', ['Unknown'])[0]
-                amount = float(group.get('Metrics', {}).get('UnblendedCost', {}).get('Amount', 0))
-                if amount > 0:
-                    services.append({'service': svc_name, 'monthly_cost_usd': round(amount, 2)})
-    except ClientError as e:
-        logger.info(f"Cost Explorer not accessible: {e.response['Error']['Code']}")
-    except Exception as e:
-        logger.info(f"Cost Explorer query skipped: {str(e)}")
-
-    return services
-
-
-def discover_cost_trend(credentials):
-    """
-    Query Cost Explorer for the last 3 monthly totals (SOW 4.1 — 30/60/90-day
-    cost trend widget). Returns a list of {month, cost_usd} newest-last.
-    Requires Cost Explorer access in the client account.
+    Fetch exact 3-month billing totals directly from AWS Cost Explorer for the Dashboard widget.
+    100% real AWS data — zero hardcoding, zero dummy/sample data, zero fallback values.
+    Returns list of {'month': 'YYYY-MM-DD', 'cost_usd': float}.
     """
     trend = []
     try:
         from datetime import timedelta
         ce = get_client('ce', credentials, 'us-east-1')
         end = datetime.utcnow().date().replace(day=1)
-        # Go back ~3 full months
+        # Calculate start date for last 3 full calendar months
         start_month = end
         for _ in range(3):
-            # move start back one month
-            prev = (start_month - timedelta(days=1)).replace(day=1)
-            start_month = prev
+            start_month = (start_month - timedelta(days=1)).replace(day=1)
+
         response = ce.get_cost_and_usage(
             TimePeriod={'Start': start_month.isoformat(), 'End': end.isoformat()},
             Granularity='MONTHLY',
@@ -1809,12 +1721,12 @@ def discover_cost_trend(credentials):
         )
         for result in response.get('ResultsByTime', []):
             period = result.get('TimePeriod', {}).get('Start', '')
-            amount = float(result.get('Total', {}).get('UnblendedCost', {}).get('Amount', 0))
+            amount = float(result.get('Total', {}).get('UnblendedCost', {}).get('Amount', 0.0))
             trend.append({'month': period, 'cost_usd': round(amount, 2)})
     except ClientError as e:
-        logger.info(f"Cost trend not accessible: {e.response['Error']['Code']}")
+        logger.info(f"Cost Explorer query skipped (permission or not enabled): {e.response['Error']['Code']}")
     except Exception as e:
-        logger.info(f"Cost trend query skipped: {str(e)}")
+        logger.info(f"Cost Explorer query skipped: {str(e)}")
     return trend
 
 
@@ -1988,7 +1900,6 @@ def _run_discovery(body, context=None):
             found.extend(safe_discover(discover_wafv2, 'WAF', credentials, region))
             found.extend(safe_discover(discover_transit_gateway, 'TransitGateway', credentials, region))
             found.extend(safe_discover(discover_security_hub, 'SecurityHub', credentials, region))
-            found.extend(safe_discover(discover_config, 'Config', credentials, region))
             found.extend(safe_discover(discover_fsx, 'FSx', credentials, region))
             found.extend(safe_discover(discover_batch, 'Batch', credentials, region))
             found.extend(safe_discover(discover_emr, 'EMR', credentials, region))
@@ -2006,13 +1917,12 @@ def _run_discovery(body, context=None):
             # 1. Launch regional scans
             region_futures = {pool.submit(_scan_one_region, r): r for r in scan_regions}
 
-            # 2. Concurrently launch global services & cost explorer
+            # 2. Concurrently launch global services & cost trend (Real-time data only, zero dummy/fallback)
             cf_future = pool.submit(safe_discover, discover_cloudfront, 'CloudFront', credentials, 'us-east-1')
             r53_future = pool.submit(safe_discover, discover_route53, 'Route53', credentials, 'us-east-1')
             iam_future = pool.submit(safe_discover, discover_iam, 'IAM', credentials, 'us-east-1')
             s3_future = pool.submit(safe_discover, discover_s3, 'S3', credentials, primary_region if primary_region != 'all' else 'us-east-1')
-            ce_future = pool.submit(discover_services_from_cost_explorer, credentials)
-            trend_future = pool.submit(discover_cost_trend, credentials)
+            trend_future = pool.submit(fetch_cost_trend, credentials)
 
             # 3. Gather regional results with remaining time budget
             elapsed = time.time() - scan_start_time
@@ -2051,21 +1961,16 @@ def _run_discovery(body, context=None):
                 except Exception as ge:
                     logger.warning(f"Global service {g_name} skipped: {ge}")
 
-            # 5. Gather cost explorer results
+            # 5. Real-time 3-month billing metrics from AWS Cost Explorer (Zero dummy / zero fallback)
+            services_footprint = []
             try:
-                services_footprint = ce_future.result(timeout=2.0) or []
-            except Exception:
-                services_footprint = []
-
-            try:
-                cost_trend = trend_future.result(timeout=2.0) or []
+                cost_trend = trend_future.result(timeout=2.5) or []
             except Exception:
                 cost_trend = []
 
-        # 6. Extra services via CloudControl: only inspect active regions within remaining budget
+        # 6. Extra services via CloudControl: inspect active and target regions directly
         if (time.time() - scan_start_time) < (DISCOVERY_TIMEOUT + 1.0):
             extra_resources = _inspect_extra_services(
-                services_footprint,
                 credentials,
                 scan_regions,
                 active_regions=active_regions,
@@ -2073,7 +1978,7 @@ def _run_discovery(body, context=None):
             )
             if extra_resources:
                 all_resources.extend(extra_resources)
-                logger.info(f"Discovered {len(extra_resources)} extra resources from Cost Explorer services")
+                logger.info(f"Discovered {len(extra_resources)} extra resources via Cloud Control API")
 
         config_relationships = []
 

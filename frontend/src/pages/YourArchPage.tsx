@@ -1292,7 +1292,7 @@ export default function YourArchPage() {
             {viewMode === 'diagram' && (
               <div className="mb-4 flex items-center gap-2">
                 <span className="text-xs text-gray-500">View:</span>
-                {(['logical', 'network', 'dataflow', 'cost', 'security'] as const).map(mode => (
+                {(['logical', 'network', 'dataflow', 'security'] as const).map(mode => (
                   <button
                     key={mode}
                     onClick={() => {
@@ -1346,7 +1346,6 @@ export default function YourArchPage() {
                 <ArchitectureDiagram
                   resources={scanResult.resources || []}
                   relationships={scanResult.relationships || []}
-                  servicesFootprint={scanResult.servicesFootprint || []}
                   viewMode={diagramViewMode}
                   accountId={scanResult.accountId}
                 />
