@@ -9,6 +9,9 @@ export const APP_CONFIG = {
   tagline: 'See Your Cloud. Reimagine It. Perfect It.',
   apiBaseUrl: import.meta.env.VITE_API_BASE_URL || '',
   region: import.meta.env.VITE_AWS_REGION || 'ap-south-1',
+  // AWS account that hosts ArchLens. Client read-only roles must trust
+  // arn:aws:iam::<this account>:role/archlens-lambda-execution-role.
+  archlensAccountId: import.meta.env.VITE_ARCHLENS_ACCOUNT_ID || '540123261399',
 };
 
 export const WAF_PILLARS = [
