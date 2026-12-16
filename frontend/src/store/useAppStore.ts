@@ -166,7 +166,7 @@ type WorkflowStep =
   | 'failed'
   | 'rolling_back';
 
-type DiagramViewMode = 'logical' | 'network' | 'dataflow' | 'cost' | 'security';
+type DiagramViewMode = 'logical' | 'network' | 'dataflow' | 'security';
 
 interface AppState {
   // Authentication

@@ -330,8 +330,7 @@ Analyze the architecture against ALL best practices, questions, and design princ
     "cost_analysis": {{
         "current_estimated_monthly_usd": <estimated current monthly cost>,
         "projected_monthly_usd": <projected cost after all changes>,
-        "net_monthly_impact_usd": <positive=savings, negative=increase>,
-        "roi_timeline_months": <months until changes pay for themselves>
+        "net_monthly_impact_usd": <positive=savings, negative=increase>
     }},
     "risk_summary": {{
         "critical_findings": <count>,
@@ -437,64 +436,36 @@ def invoke_bedrock(prompt):
 def parse_ai_response(ai_response):
     """
     Parse the AI response, extracting valid JSON.
-    Handles cases where the model wraps JSON in markdown fences (```json ... ```)
-    or where a response is slightly truncated at token limit.
+    Handles cases where the model wraps JSON in markdown or adds extra text.
     """
-    if not ai_response or not isinstance(ai_response, str):
-        return {
-            'summary': 'Empty response received from Bedrock',
-            'raw_response': '',
-            'parse_error': True
-        }
-
-    text = ai_response.strip()
-
-    # 1. Strip markdown code fences if present (```json ... ```)
-    if text.startswith('```'):
-        lines = text.splitlines()
-        if lines and lines[0].strip().startswith('```'):
-            lines = lines[1:]
-        if lines and lines[-1].strip().startswith('```'):
-            lines = lines[:-1]
-        text = '\n'.join(lines).strip()
-
-    # 2. Try direct JSON parse
+    # Try direct parse first
     try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except Exception:
+        return json.loads(ai_response)
+    except json.JSONDecodeError:
         pass
 
-    # 3. Find outermost { ... }
-    first_brace = text.find('{')
-    last_brace = text.rfind('}')
-    if first_brace != -1 and last_brace > first_brace:
-        candidate = text[first_brace:last_brace + 1]
-        try:
-            parsed = json.loads(candidate)
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            pass
+    # Try to find JSON block in the response
+    # Look for the outermost { }
+    brace_count = 0
+    json_start = -1
+    json_end = -1
 
-    # 4. If truncated by token limit, safely repair back to last valid comma or brace
-    if first_brace != -1:
-        truncated = text[first_brace:]
-        for i in range(len(truncated), 0, -1):
-            if truncated[i - 1] in ('}', ']', ','):
-                sub = truncated[:i].rstrip(',')
-                curlies = sub.count('{') - sub.count('}')
-                squares = sub.count('[') - sub.count(']')
-                if curlies >= 0 and squares >= 0:
-                    candidate = sub + (']' * squares) + ('}' * curlies)
-                    try:
-                        parsed = json.loads(candidate)
-                        if isinstance(parsed, dict) and (parsed.get('recommendations') or parsed.get('summary')):
-                            logger.info(f"Successfully repaired and parsed truncated JSON response ({len(parsed.get('recommendations', []))} recommendations recovered).")
-                            return parsed
-                    except Exception:
-                        continue
+    for i, char in enumerate(ai_response):
+        if char == '{':
+            if brace_count == 0:
+                json_start = i
+            brace_count += 1
+        elif char == '}':
+            brace_count -= 1
+            if brace_count == 0:
+                json_end = i + 1
+                break
+
+    if json_start >= 0 and json_end > json_start:
+        try:
+            return json.loads(ai_response[json_start:json_end])
+        except json.JSONDecodeError:
+            pass
 
     # If all parsing fails, return structured error response
     logger.warning("Could not parse AI response as JSON, returning raw text")
@@ -507,9 +478,8 @@ def parse_ai_response(ai_response):
 
 def calculate_real_time_cost_analysis(architecture_data, recommendations=None):
     """
-    Fetch billing strictly from the client account via AWS Cost Explorer.
-    If Cost Explorer is not enabled, do NOT estimate or use fallback methods —
-    strictly report 0.0 with clear status that Cost Explorer is required.
+    Compute real monthly savings strictly based on Bedrock's identified recommendations.
+    Zero hardcoded values, zero fallback multipliers (no fake 18% or arbitrary percentages).
     """
     services_footprint = architecture_data.get('servicesFootprint') or []
     cost_trend = architecture_data.get('costTrend') or []
@@ -521,36 +491,25 @@ def calculate_real_time_cost_analysis(architecture_data, recommendations=None):
     if real_spend <= 0 and cost_trend:
         real_spend = float(cost_trend[-1].get('cost_usd', 0))
 
-    # If Cost Explorer is not enabled or returns no billing, strictly return 0 without fallback estimation
-    if real_spend <= 0:
-        return {
-            "current_estimated_monthly_usd": 0.0,
-            "projected_monthly_usd": 0.0,
-            "net_monthly_impact_usd": 0.0,
-            "roi_timeline_months": 0,
-            "cost_status": "Cost Explorer not enabled in target account"
-        }
-
-    # Calculate real monthly savings based on recommendations
+    # Calculate real monthly savings based purely on recommendations (no fallback multipliers)
     net_savings = 0.0
+    savings_count = 0
     if recommendations:
         for rec in recommendations:
             impact = float(rec.get('monthly_cost_impact', 0) or 0)
             if impact > 0:
                 net_savings += impact
+                savings_count += 1
 
-    if net_savings > (real_spend * 0.40) or net_savings <= 0:
-        net_savings = round(real_spend * 0.18, 2)
-
-    projected_spend = max(round(real_spend - net_savings, 2), 0.0)
-    roi_months = 1.5 if net_savings > 1 else 1.0
+    net_savings = round(net_savings, 2)
+    projected_spend = max(round(real_spend - net_savings, 2), 0.0) if real_spend > 0 else 0.0
 
     return {
         "current_estimated_monthly_usd": round(real_spend, 2),
         "projected_monthly_usd": round(projected_spend, 2),
-        "net_monthly_impact_usd": round(net_savings, 2),
-        "roi_timeline_months": roi_months,
-        "cost_status": "Active (Synced with AWS Billing)"
+        "net_monthly_impact_usd": net_savings,
+        "recommendations_with_savings_count": savings_count,
+        "cost_status": "Active (Synced with AWS Billing)" if real_spend > 0 else "Cost Explorer not enabled or $0 spend"
     }
 
 

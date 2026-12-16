@@ -342,6 +342,7 @@ export async function manageSchedule(params: {
   dayOfWeek?: string;
   timezone?: string;
   label?: string;
+  notificationEmail?: string;
 }) {
   return apiRequest('/schedule', 'POST', params as unknown as Record<string, unknown>);
 }
