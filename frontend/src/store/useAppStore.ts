@@ -95,15 +95,44 @@ interface AnalysisResult {
   };
 }
 
+interface PlannedAction {
+  recommendation_id?: string;
+  recommendation_title?: string;
+  resource_id: string;
+  resource_type?: string;
+  region?: string;
+  auto_remediable?: boolean;
+  service?: string;
+  operation?: string;
+  params?: Record<string, unknown>;
+  summary?: string;
+  reversible?: boolean;
+  reversibility_note?: string;
+  rollback_action?: {
+    service: string;
+    operation: string;
+    params: Record<string, unknown>;
+  } | null;
+}
+
 interface BackupResult {
   scanId: string;
+  accountId?: string;
   timestamp: string;
   total_resources: number;
   backups_taken: number;
   backups_failed: number;
+  config_export?: {
+    config_backup_key?: string;
+    resources_exported?: number;
+    bucket?: string;
+  };
+  planned_actions?: PlannedAction[];
+  plan_error?: string | null;
   backups: Array<{
     resource_type: string;
     resource_id: string;
+    region?: string;
     backup_type: string;
     status: string;
     backup_id?: string;

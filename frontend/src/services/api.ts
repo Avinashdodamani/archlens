@@ -292,13 +292,19 @@ export async function getTerraformStatus(jobId: string) {
  * Trigger backup of affected resources.
  */
 export async function triggerBackup(params: {
-  action: 'backup' | 'rollback' | 'status';
+  action: 'backup' | 'deploy' | 'rollback' | 'status' | 'deploy_success' | 'deploy_failed';
   roleArn?: string;
+  region?: string;
   scanId?: string;
   recommendationId?: string;
   recommendations?: unknown[];
   architectureData?: unknown;
   backupResult?: unknown;
+  plannedActions?: unknown[];
+  affectedResources?: unknown[];
+  configBackupKey?: string;
+  deploymentDuration?: string;
+  errorMessage?: string;
 }) {
   return apiRequest('/backup', 'POST', params as unknown as Record<string, unknown>);
 }

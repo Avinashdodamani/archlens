@@ -20,6 +20,7 @@ logger.setLevel(logging.INFO)
 s3_client = boto3.client('s3')
 dynamodb = boto3.resource('dynamodb')
 sqs_client = boto3.client('sqs')
+cfn_client = boto3.client('cloudformation')
 
 
 def _normalize_sqs_url(url_or_arn, default_region='ap-south-1'):
@@ -222,7 +223,8 @@ def clean_template(raw_template):
 
 def validate_template_structure(template):
     """
-    Basic structural validation of the CloudFormation template.
+    Validate the CloudFormation template using AWS CloudFormation ValidateTemplate API
+    plus basic structural checks. No fallback.
     Returns (is_valid, issues_list).
     """
     issues = []
@@ -238,10 +240,17 @@ def validate_template_structure(template):
 
     # Check for common security issues
     if '* ' in template and 'Action:' in template:
-        # This is a rough check - could be in resource ARNs which is OK
         action_lines = [l for l in template.split('\n') if 'Action:' in l and '*' in l]
         if action_lines:
             issues.append("Warning: Wildcard (*) found in IAM actions - review for least privilege")
+
+    # Official AWS CloudFormation syntax & reference validation ($0 cost, read-only)
+    try:
+        cfn_client.validate_template(TemplateBody=template)
+    except ClientError as ce:
+        issues.append(f"AWS CloudFormation ValidationError: {ce.response['Error']['Message']}")
+    except Exception as e:
+        issues.append(f"AWS CloudFormation validation failed: {str(e)}")
 
     return len([i for i in issues if not i.startswith('Warning')]) == 0, issues
 

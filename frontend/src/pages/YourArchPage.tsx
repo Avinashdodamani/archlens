@@ -30,13 +30,15 @@ import {
   BookOpenIcon,
 } from '@heroicons/react/24/outline';
 
+const ARCHLENS_ACCOUNT_ID = import.meta.env.VITE_ARCHLENS_ACCOUNT_ID || '540123261399';
+
 const TRUST_POLICY_JSON = `{
   "Version": "2012-10-17",
   "Statement": [
     {
       "Effect": "Allow",
       "Principal": {
-        "AWS": "arn:aws:iam::338920687491:role/archlens-lambda-execution-role"
+        "AWS": "arn:aws:iam::${ARCHLENS_ACCOUNT_ID}:role/archlens-lambda-execution-role"
       },
       "Action": "sts:AssumeRole"
     }
@@ -49,7 +51,7 @@ Description: 'ArchLens - Read-Only Cross-Account Role for Architecture Discovery
 Parameters:
   ArchLensAccountId:
     Type: String
-    Default: '338920687491'
+    Default: '${ARCHLENS_ACCOUNT_ID}'
     Description: 'AWS Account ID of the ArchLens platform'
 
   ExternalId:
@@ -90,7 +92,7 @@ Outputs:
 const TERRAFORM_TEMPLATE = `# ArchLens - Read-Only Cross-Account Role for Architecture Discovery
 variable "archlens_account_id" {
   type        = string
-  default     = "338920687491"
+  default     = "${ARCHLENS_ACCOUNT_ID}"
   description = "AWS Account ID of the ArchLens platform"
 }
 
@@ -1117,7 +1119,7 @@ export default function YourArchPage() {
                   {scanError.includes('sts:AssumeRole') ? (
                     <>
                       Cross-Account Access Denied: The target role must add ArchLens account{' '}
-                      <code className="px-1.5 py-0.5 bg-dark-900 rounded text-primary-300 font-mono text-xs">338920687491</code>{' '}
+                      <code className="px-1.5 py-0.5 bg-dark-900 rounded text-primary-300 font-mono text-xs">{ARCHLENS_ACCOUNT_ID}</code>{' '}
                       to its <strong>Trust Relationship</strong>.
                     </>
                   ) : (
@@ -1466,7 +1468,7 @@ export default function YourArchPage() {
                 <ol className="list-decimal list-inside space-y-2 text-gray-200">
                   <li>Open the <strong>AWS IAM Console</strong> in your target AWS account.</li>
                   <li>Navigate to <strong>Roles</strong> &rarr; Click <strong>Create role</strong>.</li>
-                  <li>Select <strong>AWS account</strong> &rarr; Choose <strong>Another AWS account</strong> &rarr; Enter ArchLens Account ID: <code className="px-2 py-0.5 bg-dark-950 rounded text-primary-300 font-mono font-bold">338920687491</code>.</li>
+                  <li>Select <strong>AWS account</strong> &rarr; Choose <strong>Another AWS account</strong> &rarr; Enter ArchLens Account ID: <code className="px-2 py-0.5 bg-dark-950 rounded text-primary-300 font-mono font-bold">{ARCHLENS_ACCOUNT_ID}</code>.</li>
                   <li>In permissions, attach the official AWS managed policy: <code className="font-mono text-emerald-300 font-semibold">ReadOnlyAccess</code>.</li>
                   <li>Name the role <code className="font-mono text-emerald-300 font-semibold">ArchLensCrossAccountRole</code> and click <strong>Create role</strong>.</li>
                   <li>Copy the generated Role ARN and paste it into the ArchLens scan input field above.</li>
