@@ -84,6 +84,8 @@ interface AnalysisResult {
       projected_monthly_usd: number;
       net_monthly_impact_usd: number;
       roi_timeline_months: number;
+      month_to_date_usd?: number;
+      forecasted_monthly_usd?: number;
     };
     risk_summary?: {
       critical_findings: number;
@@ -293,7 +295,7 @@ const initialState = {
   backupResult: null,
   selectedPillars: [],
   activeTab: 'dashboard',
-  darkMode: true,
+  darkMode: false,
   sidebarCollapsed: false,
   diagramViewMode: 'logical' as DiagramViewMode,
   searchQuery: '',
