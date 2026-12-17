@@ -13,11 +13,16 @@ import InsightHubPage from './pages/InsightHubPage';
 import CallbackPage from './pages/CallbackPage';
 
 function App() {
-  const { isAuthenticated, setAuth, syncScansFromBackend, reset } = useAppStore();
+  const { isAuthenticated, setAuth, syncScansFromBackend, reset, darkMode } = useAppStore();
 
   useEffect(() => {
     checkAuthStatus();
   }, []);
+
+  // Keep the <html> dark class in sync with the store on every change.
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+  }, [darkMode]);
 
   async function checkAuthStatus() {
     try {

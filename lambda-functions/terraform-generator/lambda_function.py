@@ -91,12 +91,11 @@ Required files:
 
 ### Provider & Backend Configuration:
 - Use terraform block with required_providers (hashicorp/aws with version constraint ~> 5.0)
-- Configure S3 backend for state storage (bucket: archlens-data, key: terraform/{scan_id}/terraform.tfstate)
+- Use standard local state (do NOT hardcode any S3 backend bucket name)
 - Set provider region using variable
 - Enable default_tags in the provider block
 
 ### Safety Requirements (MANDATORY):
-- lifecycle {{ prevent_destroy = true }} on ALL stateful resources (databases, S3 buckets, EFS, etc.)
 - lifecycle {{ create_before_destroy = true }} for resources that need zero-downtime replacement
 - lifecycle {{ ignore_changes = [...] }} for attributes managed outside Terraform
 - Use data sources for existing resources - do NOT recreate what already exists
@@ -121,7 +120,6 @@ common_tags = {{
   Environment = var.environment
   ManagedBy   = "ArchLens-Terraform"
   ScanId      = "{scan_id}"
-  CreatedAt   = timestamp()
 }}
 ```
 
@@ -130,10 +128,6 @@ common_tags = {{
 - environment (string, default "dev", validation: dev/staging/prod)
 - project_name (string, default "archlens")
 - Any resource-specific variables the recommendations require
-
-### State Management:
-- Configure S3 backend with DynamoDB locking
-- Use terraform workspace-aware naming where applicable
 
 ## OUTPUT FORMAT:
 - Start DIRECTLY with: # === FILENAME: main.tf ===

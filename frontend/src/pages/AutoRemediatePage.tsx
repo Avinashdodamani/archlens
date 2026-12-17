@@ -18,19 +18,33 @@ export default function AutoRemediatePage() {
   const navigate = useNavigate();
   const {
     scanResult, analysisResult, backupResult, setBackupResult,
-    roleArn, currentStep, setCurrentStep, isLoading, setLoading,
+    roleArn, selectedRegion, currentStep, setCurrentStep, isLoading, setLoading,
     selectedRecommendationId, setSelectedRecommendationId,
   } = useAppStore();
 
   const [writeRoleArn, setWriteRoleArn] = useState('');
-  const [deployProgress, setDeployProgress] = useState(0);
   const [reviewAcknowledged, setReviewAcknowledged] = useState(false);
   const [deployLogs, setDeployLogs] = useState<string[]>([]);
+  const [deployOutcome, setDeployOutcome] = useState<{
+    status: string;
+    applied: Array<{ resource_id: string; type?: string; region?: string; operation?: string; changes?: string[] }>;
+    skipped: Array<{ resource_id: string; type?: string; region?: string; reason?: string }>;
+    errors: Array<{ resource_id: string; region?: string; operation?: string; error: string }>;
+  } | null>(null);
+  const [rollbackOutcome, setRollbackOutcome] = useState<{
+    status: string;
+    rollback_results: Array<{ resource_id: string; resource_type?: string; region?: string; rollback_status: string; operation?: string; rollback_instruction?: string; backup_id?: string; error?: string }>;
+    errors: Array<{ resource_id: string; region?: string; error: string }>;
+  } | null>(null);
+
+  const effectiveRegion = scanResult?.regions?.[0] || selectedRegion || 'ap-south-1';
 
   // Reset backupResult if the scan has changed
   useEffect(() => {
     if (backupResult && scanResult?.scanId && backupResult.scanId !== scanResult.scanId) {
       setBackupResult(null);
+      setDeployOutcome(null);
+      setRollbackOutcome(null);
       setCurrentStep('scripts_ready');
     }
   }, [scanResult?.scanId]);
@@ -38,17 +52,8 @@ export default function AutoRemediatePage() {
   const allRecommendations = analysisResult?.analysis?.recommendations || [];
   const selectedRec = allRecommendations.find((r) => r.id === selectedRecommendationId);
   const activeRecommendations = selectedRec ? [selectedRec] : allRecommendations;
-
-  // Change Set preview derived from the active recommendations (SOW 4.4)
-  const changeSet = activeRecommendations.map((r) => ({
-    action: (r.current_state || '').toLowerCase().includes('none') || (r.affected_resources?.length || 0) === 0
-      ? 'Create' : 'Modify',
-    title: r.title,
-    pillar: r.pillar,
-    affected: (r.affected_resources || []).slice(0, 3).join(', ') +
-      ((r.affected_resources?.length || 0) > 3 ? ` +${(r.affected_resources!.length - 3)} more` : ''),
-    downtime: r.downtime_required,
-  }));
+  const plannedActions = backupResult?.planned_actions || [];
+  const nonReversibleActions = plannedActions.filter((a) => !a.reversible);
 
   async function handleTakeBackup() {
     if (!writeRoleArn) {
@@ -57,12 +62,16 @@ export default function AutoRemediatePage() {
     }
 
     setLoading(true);
+    setDeployOutcome(null);
+    setRollbackOutcome(null);
+    setReviewAcknowledged(false);
     setCurrentStep('backing_up');
 
     try {
       const response = await triggerBackup({
         action: 'backup',
         roleArn: writeRoleArn,
+        region: effectiveRegion,
         scanId: scanResult?.scanId,
         recommendationId: analysisResult?.recommendationId,
         recommendations: activeRecommendations,
@@ -75,10 +84,10 @@ export default function AutoRemediatePage() {
       } else {
         setBackupResult(response.data as any);
         setCurrentStep('backup_complete');
-        toast.success('Backups complete! Review below and approve deployment.');
+        toast.success('Complete config backup taken! Review the Change Set Preview below before approving.');
       }
-    } catch {
-      toast.error('Backup failed');
+    } catch (err: any) {
+      toast.error(err?.message || 'Backup failed');
       setCurrentStep('scripts_ready');
     } finally {
       setLoading(false);
@@ -86,95 +95,117 @@ export default function AutoRemediatePage() {
   }
 
   async function handleDeploy() {
+    if (!writeRoleArn) {
+      toast.error('Write Role ARN is required for deployment');
+      return;
+    }
+
     setCurrentStep('deploying');
-    setDeployProgress(0);
+    setDeployOutcome(null);
+    const startTs = new Date().toLocaleTimeString();
     setDeployLogs([
-      `[${new Date().toLocaleTimeString()}] [INIT] Initiating automated safe deployment pipeline...`,
-      `[${new Date().toLocaleTimeString()}] [SAFETY] Layer 1: Validating pre-change backup manifest (EBS / RDS / S3 config)...`,
-      `[${new Date().toLocaleTimeString()}] [AUTH] Assuming cross-account deployment execution role...`,
+      `[${startTs}] [AUTH] Assuming write role ${writeRoleArn}...`,
+      `[${startTs}] [EXEC] Sending ${plannedActions.length} planned action(s) to AWS in their exact resource regions...`,
     ]);
 
-    const startTime = Date.now();
-
-    const interval = setInterval(() => {
-      setDeployProgress((prev) => {
-        const next = prev + 12;
-        const now = new Date().toLocaleTimeString();
-
-        if (next >= 25 && prev < 25) {
-          setDeployLogs((l) => [...l, `[${now}] [PLAN] Generating CloudFormation ChangeSet (zero deletion policy enforced)...`]);
-        } else if (next >= 50 && prev < 50) {
-          setDeployLogs((l) => [...l, `[${now}] [APPLY] Executing infrastructure modifications for selected AWS Well-Architected Framework recommendations...`]);
-        } else if (next >= 75 && prev < 75) {
-          setDeployLogs((l) => [...l, `[${now}] [CANARY] Executing Layer 4: Running automated canary health probes and latency checks...`]);
-        } else if (next >= 90 && prev < 90) {
-          setDeployLogs((l) => [...l, `[${now}] [AUDIT] Layer 6: Committing audit trail event to Amazon CloudWatch and DynamoDB...`]);
-        }
-
-        if (next >= 100) {
-          clearInterval(interval);
-
-          // Trigger real deployment mutation via backup-manager for active recommendations
-          const affectedList = activeRecommendations.flatMap((r: any) => r.affected_resources || []);
-          const durationSeconds = Math.round((Date.now() - startTime) / 1000);
-
-          triggerBackup({
-            action: 'deploy' as any,
-            roleArn: writeRoleArn,
-            scanId: scanResult?.scanId,
-            recommendationId: analysisResult?.recommendationId,
-            recommendations: activeRecommendations,
-            affectedResources: affectedList,
-            deploymentDuration: `${durationSeconds}s`,
-          } as any)
-            .then(() => {
-              setDeployLogs((l) => [
-                ...l,
-                `[${now}] [SUCCESS] Deployment completed successfully! Resources updated in AWS account.`,
-              ]);
-              setCurrentStep('success');
-              toast.success('Deployment successful! Real AWS resources updated.');
-            })
-            .catch((err) => {
-              setDeployLogs((l) => [
-                ...l,
-                `[${now}] [ERROR] Deployment failed: ${err.message || 'Check IAM write role permissions.'}`,
-              ]);
-              toast.error('Deployment mutation failed');
-            });
-
-          return 100;
-        }
-        return next;
+    try {
+      const response = await triggerBackup({
+        action: 'deploy',
+        roleArn: writeRoleArn,
+        region: effectiveRegion,
+        scanId: scanResult?.scanId,
+        recommendationId: analysisResult?.recommendationId,
+        plannedActions,
+        recommendations: activeRecommendations,
+        architectureData: scanResult,
+        backupResult,
       });
-    }, 1500);
+
+      const now = new Date().toLocaleTimeString();
+      if (response.error) {
+        setDeployLogs((l) => [...l, `[${now}] [ERROR] ${response.error}`]);
+        toast.error(response.error);
+        setCurrentStep('failed');
+        return;
+      }
+
+      const data = response.data as any;
+      const result = data?.result || {};
+      const applied = result.applied || [];
+      const skipped = result.skipped || [];
+      const errors = result.errors || [];
+
+      const newLogs: string[] = [];
+      applied.forEach((a: any) => {
+        newLogs.push(`[${now}] [APPLIED] ${a.resource_id} (${a.region || effectiveRegion}) via ${a.operation}: ${(a.changes || []).join(', ')}`);
+      });
+      skipped.forEach((s: any) => {
+        newLogs.push(`[${now}] [SKIPPED] ${s.resource_id} (${s.region || effectiveRegion}): ${s.reason}`);
+      });
+      errors.forEach((e: any) => {
+        newLogs.push(`[${now}] [ERROR] ${e.resource_id} (${e.region || effectiveRegion})${e.operation ? ` [${e.operation}]` : ''}: ${e.error}`);
+      });
+
+      setDeployLogs((l) => [...l, ...newLogs]);
+      setDeployOutcome({ status: data?.status || 'unknown', applied, skipped, errors });
+
+      if (data?.status === 'failed' || (errors.length > 0 && applied.length === 0)) {
+        toast.error(errors[0]?.error || 'Deployment failed in AWS');
+        setCurrentStep('failed');
+      } else if (errors.length > 0 || data?.status === 'partial') {
+        toast.error(`Deployment completed with ${errors.length} error(s). Review details or click Rollback.`);
+        setCurrentStep('failed');
+      } else {
+        toast.success(`Deployment completed: ${applied.length} change(s) applied in AWS.`);
+        setCurrentStep('success');
+      }
+    } catch (err: any) {
+      const now = new Date().toLocaleTimeString();
+      const msg = err?.message || 'Deployment failed. Check IAM write role permissions.';
+      setDeployLogs((l) => [...l, `[${now}] [ERROR] ${msg}`]);
+      toast.error(msg);
+      setCurrentStep('failed');
+    }
   }
 
   async function handleRollback() {
     if (!backupResult) return;
+    if (!writeRoleArn) {
+      toast.error('Write Role ARN is required to execute rollback');
+      return;
+    }
 
-    setCurrentStep('rolling_back');
     setLoading(true);
-
-    // Send deploy_failed notification
-    triggerBackup({
-      action: 'deploy_failed' as any,
-      scanId: scanResult?.scanId,
-      recommendationId: analysisResult?.recommendationId,
-      errorMessage: 'Deployment failed — rollback initiated by user',
-    } as any).catch(() => {});
-
     try {
-      await triggerBackup({
+      const res = await triggerBackup({
         action: 'rollback',
         roleArn: writeRoleArn,
+        region: effectiveRegion,
         scanId: scanResult?.scanId,
-        backupResult: backupResult as any,
+        configBackupKey: backupResult.config_export?.config_backup_key,
+        plannedActions,
+        backupResult,
       });
-      toast.success('Rollback initiated! Resources will be restored from backup.');
-      setCurrentStep('idle');
-    } catch {
-      toast.error('Rollback failed. Manual intervention required.');
+
+      if (res.error) {
+        toast.error(res.error);
+        return;
+      }
+
+      const data = res.data as any;
+      setRollbackOutcome({
+        status: data?.status || 'rollback_completed',
+        rollback_results: data?.rollback_results || [],
+        errors: data?.errors || [],
+      });
+
+      if ((data?.errors || []).length > 0) {
+        toast.error(`Rollback finished with ${data.errors.length} error(s).`);
+      } else {
+        toast.success('Rollback executed! Reversible settings have been restored.');
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Rollback failed.');
     } finally {
       setLoading(false);
     }
@@ -404,6 +435,17 @@ export default function AutoRemediatePage() {
           </div>
 
           <div className="space-y-2">
+            {backupResult.config_export?.config_backup_key && (
+              <div className="p-3 bg-emerald-500/10 rounded-lg border border-emerald-500/20 flex items-center justify-between text-xs">
+                <div>
+                  <span className="font-semibold text-emerald-300">Complete Live Config Backup (S3): </span>
+                  <span className="font-mono text-gray-300">{backupResult.config_export.config_backup_key}</span>
+                </div>
+                <span className="text-emerald-400 font-semibold">
+                  {backupResult.config_export.resources_exported || 0} resource(s)
+                </span>
+              </div>
+            )}
             {backupResult.backups?.map((backup, idx) => (
               <div key={idx} className="flex items-start justify-between p-3 bg-dark-900 rounded-lg border border-dark-700">
                 <div className="flex items-start gap-3">
@@ -413,16 +455,14 @@ export default function AutoRemediatePage() {
                     <XCircleIcon className="w-5 h-5 text-red-400 mt-0.5" />
                   )}
                   <div>
-                    <p className="text-sm text-white font-medium">{backup.resource_type}: {backup.resource_id}</p>
+                    <p className="text-sm text-white font-medium">
+                      {backup.resource_type}: {backup.resource_id}
+                      {backup.region && <span className="ml-2 text-xs font-mono text-gray-400">({backup.region})</span>}
+                    </p>
                     <p className="text-xs text-gray-500">{backup.backup_type} — {backup.backup_id || 'Snapshot ID pending'}</p>
                     {backup.error && (
                       <div className="mt-1.5 p-2 rounded bg-red-500/10 border border-red-500/20 text-xs">
                         <p className="text-red-400 font-mono text-[11px] break-all">{backup.error}</p>
-                        {backup.error.includes('CreateBackup') && (
-                          <p className="text-gray-300 mt-1">
-                            💡 <strong>Fix:</strong> Role lacks <code className="text-amber-300 font-mono">dynamodb:CreateBackup</code> permission. Attach it to your IAM role in the AWS Console to enable snapshots.
-                          </p>
-                        )}
                       </div>
                     )}
                   </div>
@@ -437,6 +477,19 @@ export default function AutoRemediatePage() {
           {/* Deploy — requires explicit review acknowledgement first */}
           {currentStep === 'backup_complete' && (
             <div className="mt-6">
+              {nonReversibleActions.length > 0 && (
+                <div className="mb-4 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-start gap-2">
+                  <ExclamationTriangleIcon className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-semibold text-amber-300">
+                      {nonReversibleActions.length} action(s) are Non-Reversible or require manual/IaC deployment
+                    </p>
+                    <p className="text-amber-300/80 mt-0.5">
+                      Review the Reversibility column in the Change Set Preview below before approving.
+                    </p>
+                  </div>
+                </div>
+              )}
               <label className="flex items-start gap-2.5 mb-4 cursor-pointer">
                 <input
                   type="checkbox"
@@ -445,14 +498,14 @@ export default function AutoRemediatePage() {
                   className="mt-0.5"
                 />
                 <span className="text-sm text-gray-300">
-                  I have reviewed the affected resources and the generated CloudFormation/Terraform changes above,
-                  and I approve deploying them. Backups have been taken and rollback is available.
+                  I have reviewed the complete backup, affected resources, exact AWS API actions, and reversibility details below,
+                  and I approve deploying them.
                 </span>
               </label>
               <div className="flex items-center gap-4">
                 <button
                   onClick={handleDeploy}
-                  disabled={!reviewAcknowledged}
+                  disabled={!reviewAcknowledged || plannedActions.length === 0}
                   className="btn-success flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <PlayIcon className="w-5 h-5" />
@@ -467,47 +520,51 @@ export default function AutoRemediatePage() {
         </div>
       )}
 
-      {/* Change Set Preview (SOW 4.4) — shown before deploy */}
-      {backupResult && currentStep === 'backup_complete' && changeSet.length > 0 && (
+      {/* Real-Time Change Set Preview — shown before deploy */}
+      {backupResult && currentStep === 'backup_complete' && (
         <div className="card">
           <div className="flex items-center justify-between mb-4">
             <h2 className="text-lg font-semibold text-white flex items-center gap-2">
               <DocumentMagnifyingGlassIcon className="w-5 h-5 text-primary-400" />
-              Change Set Preview
+              Change Set Preview (Live AWS Action Plan)
             </h2>
             <span className="text-xs text-gray-500 bg-dark-900 px-2.5 py-1 rounded-full">
-              {changeSet.length} planned change{changeSet.length === 1 ? '' : 's'}
+              {plannedActions.length} planned action{plannedActions.length === 1 ? '' : 's'}
             </span>
           </div>
-          <p className="text-sm text-gray-400 mb-4">
-            A dry-run of exactly what will change when you deploy. No resource is deleted — all operations are create/modify with backups already taken.
-          </p>
+          {backupResult.plan_error && (
+            <div className="mb-4 p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-xs text-red-300">
+              <strong>Failed to build action plan:</strong> {backupResult.plan_error}
+            </div>
+          )}
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-dark-700/50">
-                  <th className="text-left py-2.5 px-3 text-xs text-gray-500 font-semibold uppercase tracking-wider">Action</th>
-                  <th className="text-left py-2.5 px-3 text-xs text-gray-500 font-semibold uppercase tracking-wider">Recommendation</th>
-                  <th className="text-left py-2.5 px-3 text-xs text-gray-500 font-semibold uppercase tracking-wider">Pillar</th>
-                  <th className="text-left py-2.5 px-3 text-xs text-gray-500 font-semibold uppercase tracking-wider">Affected Resources</th>
-                  <th className="text-left py-2.5 px-3 text-xs text-gray-500 font-semibold uppercase tracking-wider">Downtime</th>
+                  <th className="text-left py-2.5 px-3 text-xs text-gray-500 font-semibold uppercase tracking-wider">Resource &amp; Region</th>
+                  <th className="text-left py-2.5 px-3 text-xs text-gray-500 font-semibold uppercase tracking-wider">AWS API Call</th>
+                  <th className="text-left py-2.5 px-3 text-xs text-gray-500 font-semibold uppercase tracking-wider">Planned Change</th>
+                  <th className="text-left py-2.5 px-3 text-xs text-gray-500 font-semibold uppercase tracking-wider">Reversibility</th>
                 </tr>
               </thead>
               <tbody>
-                {changeSet.map((c, i) => (
+                {plannedActions.map((act, i) => (
                   <tr key={i} className="border-b border-dark-800/50">
                     <td className="py-2.5 px-3">
-                      <span className={`badge ${c.action === 'Create' ? 'bg-green-500/20 text-green-300' : 'bg-yellow-500/20 text-yellow-300'}`}>
-                        {c.action}
-                      </span>
+                      <p className="text-white font-mono text-xs">{act.resource_id}</p>
+                      <p className="text-[11px] text-gray-400">{act.resource_type} · {act.region || effectiveRegion}</p>
                     </td>
-                    <td className="py-2.5 px-3 text-white">{c.title}</td>
-                    <td className="py-2.5 px-3 text-gray-400">{c.pillar}</td>
-                    <td className="py-2.5 px-3 text-gray-400">{c.affected || '—'}</td>
+                    <td className="py-2.5 px-3 font-mono text-xs text-primary-300">
+                      {act.auto_remediable ? `${act.service}.${act.operation}` : 'Manual / IaC'}
+                    </td>
+                    <td className="py-2.5 px-3 text-gray-300 text-xs">{act.summary || act.recommendation_title}</td>
                     <td className="py-2.5 px-3">
-                      <span className={`text-xs font-medium ${c.downtime === 'NONE' ? 'text-green-400' : c.downtime === 'PLANNED' ? 'text-yellow-400' : 'text-red-400'}`}>
-                        {c.downtime || 'NONE'}
+                      <span className={`badge ${act.reversible ? 'bg-green-500/20 text-green-300' : 'bg-amber-500/20 text-amber-300'}`}>
+                        {act.reversible ? 'Reversible' : 'Non-Reversible'}
                       </span>
+                      {act.reversibility_note && (
+                        <p className="text-[11px] text-gray-400 mt-1">{act.reversibility_note}</p>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -517,34 +574,23 @@ export default function AutoRemediatePage() {
         </div>
       )}
 
-      {/* Deployment Progress & Live Terminal */}
-      {(currentStep === 'deploying' || currentStep === 'monitoring') && (
+      {/* Real-Time Deployment Execution & Terminal */}
+      {currentStep === 'deploying' && (
         <div className="card space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-lg font-semibold text-white flex items-center gap-2">
-              <span className="w-2.5 h-2.5 rounded-full bg-primary-400 animate-pulse" />
-              Live Deployment Execution
+              <div className="w-4 h-4 border-2 border-primary-400 border-t-transparent rounded-full animate-spin" />
+              Executing Real-Time AWS Changes...
             </h2>
             <span className="text-xs text-primary-400 font-mono font-bold bg-primary-500/10 px-2.5 py-1 rounded-full border border-primary-500/20">
-              {deployProgress}% COMPLETE
+              {effectiveRegion}
             </span>
           </div>
 
-          <div className="w-full bg-dark-700 rounded-full h-3 overflow-hidden">
-            <div
-              className="bg-gradient-to-r from-primary-500 to-emerald-500 h-3 rounded-full transition-all duration-500"
-              style={{ width: `${deployProgress}%` }}
-            />
-          </div>
-
-          {/* Terminal Log */}
           <div className="rounded-xl border border-dark-700 bg-dark-950 p-4 font-mono text-xs overflow-hidden">
             <div className="flex items-center justify-between pb-2 mb-2 border-b border-dark-800 text-gray-500 text-[11px]">
-              <span className="flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-green-500" />
-                archlens-deployment-daemon.log
-              </span>
-              <span>ap-south-1 · AWS CloudFormation</span>
+              <span>aws-remediation-execution.log</span>
+              <span>{effectiveRegion} · Live AWS SDK</span>
             </div>
             <div className="space-y-1.5 max-h-56 overflow-y-auto">
               {deployLogs.map((log, idx) => (
@@ -554,61 +600,86 @@ export default function AutoRemediatePage() {
               ))}
             </div>
           </div>
-
-          {/* Emergency Rollback Button */}
-          <div className="flex items-center justify-between pt-2">
-            <p className="text-xs text-gray-400">
-              All operations are protected by Layer 5 instant rollback.
-            </p>
-            <button onClick={handleRollback} className="btn-danger flex items-center gap-2 text-xs py-2 px-3">
-              <ArrowPathIcon className="w-4 h-4" />
-              Emergency Rollback
-            </button>
-          </div>
         </div>
       )}
 
       {/* Success */}
       {currentStep === 'success' && (
-        <div className="card bg-gradient-to-br from-green-500/10 via-dark-800 to-dark-900 border-green-500/30">
-          <div className="text-center py-8 max-w-xl mx-auto">
+        <div className="card bg-gradient-to-br from-green-500/10 via-dark-800 to-dark-900 border-green-500/30 space-y-4">
+          <div className="text-center py-4 max-w-xl mx-auto">
             <div className="w-16 h-16 rounded-2xl bg-green-500/20 text-green-400 border border-green-500/30 flex items-center justify-center mx-auto mb-4">
               <CheckCircleIcon className="w-10 h-10" />
             </div>
-            <h2 className="text-2xl font-bold text-white mb-2">Deployment Successfully Completed!</h2>
-            <p className="text-gray-300 text-sm mb-6 leading-relaxed">
-              Your architecture modifications have been safely deployed with zero downtime. Automated pre-change snapshots and audit logs have been archived.
+            <h2 className="text-2xl font-bold text-white mb-2">Deployment Completed!</h2>
+            <p className="text-gray-300 text-sm mb-4 leading-relaxed">
+              {deployOutcome?.applied?.length || 0} change(s) applied in AWS
+              {deployOutcome?.skipped?.length ? ` · ${deployOutcome.skipped.length} manual/IaC item(s) skipped` : ''}.
             </p>
             <div className="flex flex-wrap items-center justify-center gap-3">
-              <button
-                onClick={() => navigate('/your-arch')}
-                className="btn-primary flex items-center gap-2 shadow-lg shadow-primary-500/20 px-5 py-2.5"
-              >
+              <button onClick={() => navigate('/your-arch')} className="btn-primary flex items-center gap-2 px-5 py-2.5">
                 <span>View Updated Architecture</span>
                 <span className="text-xs">→</span>
               </button>
-              <button
-                onClick={() => navigate('/insights')}
-                className="btn-secondary flex items-center gap-2 px-4 py-2.5"
-              >
-                <span>View InsightHub Report</span>
+              <button onClick={handleRollback} disabled={isLoading} className="btn-danger flex items-center gap-2 px-4 py-2.5">
+                <ArrowPathIcon className="w-4 h-4" />
+                {isLoading ? 'Rolling back…' : 'Rollback / Revert Changes'}
               </button>
             </div>
           </div>
+
+          {deployLogs.length > 0 && (
+            <div className="rounded-xl border border-dark-700 bg-dark-950 p-4 font-mono text-xs space-y-1 max-h-48 overflow-y-auto">
+              {deployLogs.map((log, idx) => (
+                <div key={idx} className="text-gray-300">{log}</div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
       {/* Failed */}
       {currentStep === 'failed' && (
-        <div className="card bg-red-500/5 border-red-500/30">
-          <div className="text-center py-8">
-            <XCircleIcon className="w-16 h-16 text-red-400 mx-auto mb-4" />
-            <h2 className="text-xl font-bold text-white mb-2">Deployment Failed</h2>
-            <p className="text-gray-400 mb-4">An error occurred during deployment. Automatic rollback has been initiated.</p>
-            <button onClick={handleRollback} className="btn-danger flex items-center gap-2 mx-auto">
+        <div className="card bg-red-500/5 border-red-500/30 space-y-4">
+          <div className="text-center py-4">
+            <XCircleIcon className="w-14 h-14 text-red-400 mx-auto mb-3" />
+            <h2 className="text-xl font-bold text-white mb-1">Deployment Encountered Errors</h2>
+            <p className="text-gray-400 text-sm mb-4">
+              Review the exact AWS error output below. You can revert applied changes using Rollback.
+            </p>
+            <button onClick={handleRollback} disabled={isLoading} className="btn-danger flex items-center gap-2 mx-auto">
               <ArrowPathIcon className="w-5 h-5" />
-              Manual Rollback
+              {isLoading ? 'Executing Rollback…' : 'Rollback / Revert Changes'}
             </button>
+          </div>
+
+          {deployLogs.length > 0 && (
+            <div className="rounded-xl border border-red-500/20 bg-dark-950 p-4 font-mono text-xs space-y-1 max-h-56 overflow-y-auto">
+              {deployLogs.map((log, idx) => (
+                <div key={idx} className={log.includes('[ERROR]') ? 'text-red-400' : 'text-gray-300'}>{log}</div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Rollback Outcome */}
+      {rollbackOutcome && (
+        <div className="card border-dark-700 space-y-3">
+          <h3 className="text-base font-semibold text-white">Rollback Results</h3>
+          <div className="space-y-2">
+            {rollbackOutcome.rollback_results.map((rb, idx) => (
+              <div key={idx} className="p-3 bg-dark-900 rounded-lg border border-dark-700 flex items-start justify-between gap-3 text-xs">
+                <div>
+                  <p className="text-white font-mono">
+                    {rb.resource_id} {rb.region ? `(${rb.region})` : ''}
+                  </p>
+                  <p className="text-gray-400 mt-0.5">{rb.rollback_instruction || rb.error}</p>
+                </div>
+                <span className={`badge ${rb.rollback_status === 'reverted' ? 'badge-low' : rb.rollback_status === 'error' ? 'badge-critical' : 'bg-amber-500/20 text-amber-300'}`}>
+                  {rb.rollback_status}
+                </span>
+              </div>
+            ))}
           </div>
         </div>
       )}
